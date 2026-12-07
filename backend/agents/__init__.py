@@ -1,9 +1,9 @@
-"""Agent implementations package.
-
-Contains agent implementations for the Customer Support Coach platform,
-including the Knowledge Recommendation Agent and dialogue agents.
-"""
+"""Agent implementations package."""
 
 from backend.agents.knowledge_agent import KnowledgeRecommendationAgent
+from backend.agents.escalation_agent import EscalationRiskMonitorAgent
 
-__all__ = ["KnowledgeRecommendationAgent"]
+__all__ = [
+    "KnowledgeRecommendationAgent",
+    "EscalationRiskMonitorAgent",
+]

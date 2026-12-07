@@ -240,6 +240,7 @@ def _eval_relevance(
 def _eval_accuracy(
     lower_reply: str,
     policies: list[dict[str, Any]] | None,
+    customer_message: str | None = None,
 ) -> tuple[int, str] | None:
     if not policies:
         return None
@@ -251,10 +252,43 @@ def _eval_accuracy(
     if not policy_corpus.strip():
         return None
 
+    customer_corpus = (customer_message or "").lower()
+
     timeframe_matches = re.findall(
         r"\b(\d+\s*(?:business\s*)?(?:days?|hours?|weeks?|mins?|minutes?))\b",
         lower_reply,
     )
+
+    customer_provided_timeframes = [
+        timeframe
+        for timeframe in timeframe_matches
+        if timeframe in customer_corpus
+    ]
+
+    unsupported_tf = [
+        timeframe
+        for timeframe in timeframe_matches
+        if timeframe not in policy_corpus
+        and timeframe not in customer_corpus
+    ]
+
+    if unsupported_tf:
+        return 0, (
+            f"⚠️ Accuracy (0/15): Stated timeframe "
+            f"('{unsupported_tf[0]}') is not found in retrieved policy guidelines."
+        )
+
+    verified_timeframes = [
+        timeframe
+        for timeframe in timeframe_matches
+        if timeframe in policy_corpus
+    ]
+
+    if verified_timeframes:
+        return 15, (
+            f"✅ Accuracy (15/15): Stated timeframe "
+            f"('{verified_timeframes[0]}') is verified by official policy."
+        )
 
     guarantee_terms = [
         "guarantee", "guaranteed", "promise",
@@ -266,17 +300,6 @@ def _eval_accuracy(
         if term in lower_reply
     ]
 
-    if timeframe_matches:
-        unsupported_tf = [
-            timeframe for timeframe in timeframe_matches
-            if timeframe not in policy_corpus
-        ]
-
-        if unsupported_tf:
-            return 0, f"⚠️ Accuracy (0/15): Stated timeframe ('{unsupported_tf[0]}') is not found in retrieved policy guidelines."
-
-        return 15, f"✅ Accuracy (15/15): Stated timeframe ('{timeframe_matches[0]}') is verified by official policy."
-
     if found_guarantees:
         unsupported_g = [
             term for term in found_guarantees
@@ -284,9 +307,21 @@ def _eval_accuracy(
         ]
 
         if unsupported_g:
-            return 0, f"Accuracy (0/15): Unverified commitment ('{unsupported_g[0]}') is not supported by policy guidelines."
+            return 0, (
+                f"Accuracy (0/15): Unverified commitment "
+                f"('{unsupported_g[0]}') is not supported by policy guidelines."
+            )
 
-        return 15, f"Accuracy (15/15): Specific commitment ('{found_guarantees[0]}') is verified by official policy."
+        return 15, (
+            f"Accuracy (15/15): Specific commitment "
+            f"('{found_guarantees[0]}') is verified by official policy."
+        )
+
+    if customer_provided_timeframes:
+        return 10, (
+            "Accuracy (10/15): Repeated a timeframe provided by the customer; "
+            "it is not independently verified by the retrieved policy."
+        )
 
     specific_policy_rules = [
         "original receipt", "original packaging", "prepaid label",
@@ -302,10 +337,15 @@ def _eval_accuracy(
     ]
 
     if verified_rules:
-        return 15, f"Accuracy (15/15): Specific policy rule ('{verified_rules[0]}') verified against retrieved documentation."
+        return 15, (
+            f"Accuracy (15/15): Specific policy rule "
+            f"('{verified_rules[0]}') verified against retrieved documentation."
+        )
 
-    return 10, "Accuracy (10/15): General response with no detected unsupported claims; contains insufficient detail for full verification."
-
+    return 10, (
+        "Accuracy (10/15): General response with no detected unsupported claims; "
+        "contains insufficient detail for full verification."
+    )
 
 def _eval_actionability(
     lower_text: str,
@@ -503,7 +543,11 @@ class CoachingResponseAgent:
         else:
             notes.append("ℹ️ Relevance: Skipped (no customer message provided to compare).")
 
-        accuracy = _eval_accuracy(lower_text, policies)
+        accuracy = _eval_accuracy(
+            lower_text,
+            policies,
+            customer_message=customer_message,
+        )
 
         if accuracy is not None:
             earned, note = accuracy
@@ -551,10 +595,13 @@ class CoachingResponseAgent:
             "notes": notes,
         }
 
+
     def suggest_response(
         self,
         customer_text: str,
         session: Any = None,
+        policies: list[dict[str, Any]] | None = None,
+        sentiment: dict[str, Any] | None = None,
     ) -> str:
         query = (customer_text or "").strip()
 
@@ -564,48 +611,109 @@ class CoachingResponseAgent:
         product_name = "our store"
 
         if session:
-            product_name = getattr(session, "product", None) or "our store"
+            if isinstance(session, dict):
+                product_name = session.get("product") or "our store"
+            else:
+                product_name = getattr(session, "product", None) or "our store"
 
-        retrieved_chunks: list[dict[str, Any]] = []
+        # Reuse retrieved knowledge when supplied; otherwise use RAG fallback.
+        if policies is None:
+            try:
+                policies = rag_stub.retrieve(query=query, k=2)
+            except Exception as exc:
+                logger.warning(
+                    "RAG retrieval failed during response suggestion: %s",
+                    exc,
+                )
+                policies = []
 
-        try:
-            retrieved_chunks = rag_stub.retrieve(query=query, k=2)
-        except Exception as exc:
-            logger.warning(
-                "RAG retrieval failed during response suggestion: %s",
-                exc,
-            )
-
-        valid_chunks = [
-            chunk for chunk in retrieved_chunks
-            if chunk.get("score", 0.0) >= self.min_policy_score
+        valid_policies = [
+            item for item in policies
+            if isinstance(item, dict)
+            and item.get("text")
+            and item.get("score") is not None
+            and item.get("score") >= self.min_policy_score
         ]
 
-        if valid_chunks:
-            top_hit = valid_chunks[0]
-            doc_name = (
-                top_hit.get("doc_name")
-                or top_hit.get("source", "our documentation")
+        # Choose an empathetic opening based on the sentiment analysis.
+        emotion = (sentiment or {}).get("emotion", [])
+        if isinstance(emotion, list):
+            emotion = " ".join(str(item) for item in emotion)
+
+        emotion = str(emotion).lower()
+        detected_sentiment = str(
+            (sentiment or {}).get("sentiment", "")
+        ).lower()
+
+        if any(word in emotion for word in ("anger", "angry", "frustration")):
+            opener = (
+                "I sincerely apologize for the frustration "
+                "you have experienced."
             )
+        elif detected_sentiment == "negative":
+            opener = (
+                "I'm sorry you're experiencing this issue. "
+                "I understand your concern."
+            )
+        else:
+            opener = "Thank you for reaching out. I'd be happy to help."
 
-            doc_text = top_hit.get("text", "").strip()
-            policy_excerpt = doc_text.split(".")[0].strip()
-
-            if len(policy_excerpt) > 120:
-                policy_excerpt = policy_excerpt[:120].rstrip() + "..."
-
+        if not valid_policies:
             return (
-                f"Thank you for contacting us regarding {product_name}. "
-                f"Under our {doc_name} policy ({policy_excerpt}.), "
-                "I will be happy to assist you. "
-                "Could you please share your order or account details "
-                "so I can take care of this for you?"
+                f"{opener} I'll be glad to assist you with "
+                f"your {product_name} inquiry. "
+                "Could you please share your order details "
+                "so I can look into this?"
             )
 
+        # Select relevant policy sentences rather than displaying raw PDF chunks.
+        query_words = set(re.findall(r"\b[a-z]{3,}\b", query.lower()))
+        relevant_sentences: list[tuple[int, str]] = []
+
+        for policy in valid_policies:
+            policy_text = policy.get("text", "").strip()
+            sentences = re.split(r"(?<=[.!?])\s+", policy_text)
+
+            for sentence in sentences:
+                sentence = sentence.strip()
+                if len(sentence) < 20:
+                    continue
+
+                sentence_words = set(
+                    re.findall(r"\b[a-z]{3,}\b", sentence.lower())
+                )
+                overlap = query_words & sentence_words
+
+                if overlap:
+                    relevant_sentences.append((len(overlap), sentence))
+
+        relevant_sentences.sort(key=lambda item: item[0], reverse=True)
+
+        policy_details: list[str] = []
+        seen: set[str] = set()
+
+        for _, sentence in relevant_sentences:
+            normalized = sentence.lower()
+            if normalized not in seen:
+                policy_details.append(sentence)
+                seen.add(normalized)
+
+            if len(policy_details) == 2:
+                break
+
+        if not policy_details:
+            return (
+                f"{opener} I'll be happy to help with your "
+                f"{product_name} inquiry. Could you please "
+                "share your order details so I can check this?"
+            )
+
+        policy_information = " ".join(policy_details)
         return (
-            f"Thank you for reaching out regarding {product_name}. "
-            "I understand your request and would be glad to help resolve this for you. "
-            "Could you please provide a few more details so I can look into this right away?"
+            f"{opener} Regarding your {product_name} inquiry, "
+            f"our available policy states: {policy_information} "
+            "Could you please share your order or tracking details "
+            "so I can help check the next steps?"
         )
 
     def run(
@@ -613,6 +721,8 @@ class CoachingResponseAgent:
         session: Any,
         message: str,
         role: str | None = None,
+        policies: list[dict[str, Any]] | None = None,
+        sentiment: dict[str, Any] | None = None,
     ) -> AgentResult:
         clean_message = (message or "").strip()
         session_id = getattr(session, "session_id", "sess-default") or "sess-default"
@@ -634,7 +744,7 @@ class CoachingResponseAgent:
             if history:
                 for item in reversed(history):
                     speaker = ""
-                    text = ""
+                    content = ""
 
                     if isinstance(item, dict):
                         speaker = (
@@ -681,6 +791,8 @@ class CoachingResponseAgent:
             suggestion = self.suggest_response(
                 clean_message,
                 session,
+                policies=policies,
+                sentiment=sentiment,
             )
 
             payload = {

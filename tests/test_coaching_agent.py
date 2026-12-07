@@ -1,3 +1,4 @@
+
 import sys
 from pathlib import Path
 
@@ -64,7 +65,6 @@ def test_relevance_ignoring_representative_and_system_messages(agent):
     reply = "I apologize for the delay. I will track your delivery right away."
     result = agent.evaluate_reply(reply, customer_message=None, history=history)
 
-    # Since no customer turns exist, Relevance should be safely skipped
     assert any("Relevance: Skipped" in n for n in result["notes"])
 
 
@@ -132,7 +132,35 @@ def test_accuracy_gives_0_for_unsupported_claim(agent):
     assert any("Accuracy (0/15)" in n for n in result["notes"])
 
 
-# 10. Proportional normalization when one or more dimensions are skipped
+# 10. Customer-provided timeframes should not be treated as unsupported claims
+def test_accuracy_does_not_penalize_customer_provided_timeframe(agent):
+    """Repeating a customer's stated timeframe should not be treated as an unsupported policy claim."""
+    policies = [
+        {
+            "text": "If a parcel has not arrived 7 business days after dispatch, contact support.",
+            "doc_name": "shipping_and_delivery.pdf",
+        }
+    ]
+
+    customer_message = (
+        "My parcel has not arrived 10 days after dispatch."
+    )
+
+    reply = (
+        "I'm sorry your parcel hasn't arrived after 10 days. "
+        "I'll check the latest shipment status for you."
+    )
+
+    result = agent.evaluate_reply(
+        reply,
+        customer_message=customer_message,
+        policies=policies,
+    )
+
+    assert any("Accuracy (10/15)" in n for n in result["notes"])
+
+
+# 11. Proportional normalization when one or more dimensions are skipped
 def test_proportional_normalization_when_dimensions_skipped(agent):
     """When context-dependent dimensions are skipped, the score is fairly normalized to 100."""
     # Only reply_text provided -> Relevance, Accuracy, and Personalization are skipped.
@@ -151,7 +179,7 @@ def test_proportional_normalization_when_dimensions_skipped(agent):
     assert any("Personalization: Skipped" in n for n in result["notes"])
 
 
-# 11. run() evaluates a reply only when the representative role is explicitly provided
+# 12. run() evaluates a reply only when the representative role is explicitly provided
 def test_run_evaluates_reply_only_when_role_is_agent(agent):
     """run() evaluates replies when role='agent', and suggests responses for customer turns."""
     session = Session(session_id="sess-test-01", product="Acme Store")
@@ -178,7 +206,7 @@ def test_run_evaluates_reply_only_when_role_is_agent(agent):
     assert res_default.result["action"] == "suggest_response"
 
 
-# 12. suggest_response() still works
+# 13. suggest_response() still works
 def test_suggest_response_works(agent):
     """suggest_response() returns a non-empty, polite suggestion."""
     session = Session(session_id="sess-test-02", product="Acme Online Store")

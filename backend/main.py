@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+from backend.agents.coaching_agent import CoachingResponseAgent
 import io
 import json
 import logging
@@ -10,12 +10,128 @@ from typing import Any, Literal
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-
+from backend.agents.intent_sentiment_agent import IntentSentimentAgent
 from backend.orchestrator import orchestrator
 from backend.services import pipeline_stub, rag_stub, storage
-
+from backend.agents.escalation_agent import EscalationRiskMonitorAgent
+from backend.core.data_models import Session
 logger = logging.getLogger(__name__)
+coaching_agent = CoachingResponseAgent()
+escalation_agent = EscalationRiskMonitorAgent()
+intent_sentiment_agent = IntentSentimentAgent()
+class StorageSessionManager:
+    """Adapter connecting the orchestrator to persistent session storage."""
 
+    def get_session(self, session_id: str):
+        return storage.load(session_id)
+
+
+session_manager = StorageSessionManager()
+def run_customer_turn_agents(session_id: str, customer_text: str):
+    """Run the multi-agent workflow and adapt its output for the existing API."""
+
+    workflow_response = orchestrator.run_multi_agent_workflow(
+        request=orchestrator.WorkflowRequest(
+            session_id=session_id,
+            message=customer_text,
+        ),
+        session_manager=session_manager,
+        sentiment_agent=intent_sentiment_agent,
+    )
+
+    if workflow_response.status != "completed" or not workflow_response.result:
+        logger.error(
+            "Multi-agent workflow failed | session_id=%s | error=%s",
+            session_id,
+            workflow_response.error,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=workflow_response.error or "Multi-agent workflow failed.",
+        )
+
+    result = workflow_response.result
+
+    # Extract intent and sentiment.
+    raw_analysis = dict(result.get("intent_sentiment") or {})
+
+    # Convert Knowledge Agent passages to the existing chunks format.
+    knowledge_data = result.get("knowledge_recommendation") or {}
+
+    raw_analysis["chunks"] = [
+        {
+            "doc_name": passage.get("doc_name")
+            or passage.get("source", "Unknown"),
+            "source": passage.get("source", "Unknown"),
+            "page": passage.get("page") or 1,
+            "text": passage.get("text", ""),
+            "score": passage.get("score") or 0.0,
+        }
+        for passage in knowledge_data.get("passages", [])
+    ]
+
+    # Preserve the complete knowledge-agent response for later use.
+    raw_analysis["knowledge_recommendation"] = knowledge_data
+
+    # Merge escalation analysis.
+    escalation_data = result.get("escalation_monitor") or {}
+
+    reasons = escalation_data.get("reasons") or []
+    risk_reason = (
+        "; ".join(reasons)
+        if isinstance(reasons, list)
+        else str(reasons)
+    )
+
+    raw_analysis.update({
+        "risk": escalation_data.get(
+            "risk_score",
+            raw_analysis.get("risk", 0),
+        ),
+        "risk_reason": risk_reason or raw_analysis.get("risk_reason", ""),
+        "strategy": escalation_data.get(
+            "recommended_strategy",
+            raw_analysis.get("strategy", ""),
+        ),
+        "escalation_monitor": escalation_data,
+    })
+
+    generated_message = (
+        result.get("customer_message") or customer_text
+    )
+
+    return generated_message, raw_analysis
+def apply_escalation_analysis(session_data, customer_text, raw_analysis):
+    try:
+        agent_session = Session(
+            session_id=session_data["session_id"],
+            mode="Replay",
+            product=session_data.get("product", "Acme Online Store"),
+            persona=session_data.get("persona") or session_data.get("customer_type"),
+            replay_transcript=session_data.get("messages", []),
+        )
+
+        result = escalation_agent.run(agent_session, customer_text)
+        escalation_data = result.result or {}
+
+        if escalation_data.get("error"):
+            logger.warning("Escalation monitor: %s", escalation_data["error"])
+            return raw_analysis
+
+        reasons = escalation_data.get("reasons") or []
+        risk_reason = "; ".join(reasons) if isinstance(reasons, list) else str(reasons)
+
+        raw_analysis.update({
+            "risk": escalation_data.get("risk_score", raw_analysis.get("risk", 0)),
+            "risk_reason": risk_reason or raw_analysis.get("risk_reason", ""),
+            "strategy": escalation_data.get("recommended_strategy", raw_analysis.get("strategy", "")),
+            "escalation_monitor": escalation_data,
+        })
+
+    except Exception:
+        logger.exception("Could not apply escalation analysis")
+
+    return raw_analysis
 # Initialize FastAPI app with Swagger /docs enabled
 app = FastAPI(
     title="Customer Support Coach API",
@@ -410,12 +526,11 @@ def generate_next_customer_message(session_id: str):
             detail=f"Configured conversation turn limit reached ({turn}/{max_turns} messages).",
         )
 
-    # Generate customer text taking into account persona and emotional progression
-    customer_text = pipeline_stub.simulate_customer(session, turn)
-
-    # Analyze customer turn using the existing intent, mood, and RAG retrieval agent pipeline
-    raw_analysis = pipeline_stub.analyze_turn(customer_text, messages, session)
-
+    # Run the multi-agent workflow for the next simulated customer turn.
+    _, raw_analysis = run_customer_turn_agents(
+        session_id,
+        customer_text,
+    )
     # Format recommendation items with derived category type
     recommendations = [
         RecommendationItem(
@@ -428,9 +543,21 @@ def generate_next_customer_message(session_id: str):
         for chunk in raw_analysis.get("chunks", [])
     ]
 
-    frustration_pct = int(raw_analysis.get("frustration", 0))
-    satisfaction_pct = max(0, min(100, 100 - frustration_pct))
-    mood = raw_analysis.get("emotion") or "Neutral"
+    frustration_value = raw_analysis.get(
+        "frustration",
+        raw_analysis.get("frustration_score", 0),
+)
+
+    frustration_pct = round(float(frustration_value) * 100)
+    frustration_pct = max(0, min(100, frustration_pct))
+
+    satisfaction_pct = 100 - frustration_pct
+    emotion = raw_analysis.get("emotion")
+    mood = (
+        ", ".join(str(item) for item in emotion)
+        if isinstance(emotion, list)
+        else str(emotion or "Neutral")
+    )
     intent = raw_analysis.get("intent") or "General inquiry"
 
     analysis_payload = {
@@ -503,9 +630,11 @@ def submit_customer_message(session_id: str, body: CustomerMessageRequest):
             detail="Customer message cannot be empty.",
         )
 
-    # Analyze customer turn using intent, mood, and RAG retrieval
-    raw_analysis = pipeline_stub.analyze_turn(customer_text, messages, session)
-
+    # Run the multi-agent workflow for the manually submitted customer message.
+    customer_text, raw_analysis = run_customer_turn_agents(
+        session_id,
+        customer_text,
+)
     recommendations = [
         RecommendationItem(
             type=pipeline_stub.derive_recommendation_type(chunk),
@@ -517,9 +646,26 @@ def submit_customer_message(session_id: str, body: CustomerMessageRequest):
         for chunk in raw_analysis.get("chunks", [])
     ]
 
-    frustration_pct = int(raw_analysis.get("frustration", 0))
-    satisfaction_pct = max(0, min(100, 100 - frustration_pct))
-    mood = raw_analysis.get("emotion") or "Neutral"
+    frustration_value = raw_analysis.get("frustration_score")
+
+    if frustration_value is None:
+        frustration_value = raw_analysis.get("frustration", 0)
+
+    frustration_value = float(frustration_value or 0)
+
+    if 0 <= frustration_value <= 1:
+        frustration_pct = round(frustration_value * 100)
+    else:
+        frustration_pct = round(frustration_value)
+
+    frustration_pct = max(0, min(100, frustration_pct))
+    satisfaction_pct = 100 - frustration_pct
+    emotion = raw_analysis.get("emotion")
+    mood = (
+        ", ".join(str(item) for item in emotion)
+        if isinstance(emotion, list)
+        else str(emotion or "Neutral")
+    )
     intent = raw_analysis.get("intent") or "General inquiry"
 
     analysis_payload = {
@@ -600,13 +746,13 @@ def submit_agent_reply(session_id: str, body: AgentReplyRequest):
     product = session.get("product")
 
     # Evaluate reply across 8 coaching dimensions using CoachingResponseAgent
-    tone_eval = pipeline_stub.evaluate_agent_reply(
-        reply_text,
-        customer_message=customer_msg,
-        history=messages,
-        policies=policies,
-        product_name=product,
-    )
+    coaching_result = coaching_agent.run(
+    session=session,
+    message=reply_text,
+    role="agent",
+)
+
+    tone_eval = coaching_result.result.get("evaluation", {})
 
     agent_message_record = {
         "role": "agent",
@@ -637,9 +783,55 @@ def submit_agent_reply(session_id: str, body: AgentReplyRequest):
     summary="End an active session",
     tags=["Conversation"],
 )
+@app.post(
+    "/api/sessions/{session_id}/end",
+    response_model=EndSessionResponse,
+    summary="End an active session",
+    tags=["Conversation"],
+)
 def end_session(session_id: str):
-    """Mark an active session as completed and finalized."""
+    """Complete the session and generate its post-interaction summary."""
+
     session = storage.load(session_id)
+
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Session '{session_id}' not found.",
+        )
+
+    if session.get("status") == "completed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Session has already been completed.",
+        )
+
+    # Mark the session as completed.
+    session["status"] = "completed"
+
+    # Run the sixth agent using the complete session dictionary.
+    try:
+        summary = orchestrator.run_post_interaction_summary(session)
+        session["post_interaction_summary"] = summary
+
+    except Exception:
+        logger.exception(
+            "Post-interaction summary failed | session_id=%s",
+            session_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Session completed, but summary generation failed.",
+        )
+
+    # Persist the completed session and summary.
+    storage.save(session)
+
+    return EndSessionResponse(
+        session_id=session_id,
+        status="completed",
+        message="Session completed successfully.",
+    )
     if not session:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -707,13 +899,21 @@ class EvaluationRunResponse(BaseModel):
 
 def _get_scenarios_path() -> str:
     possible_paths = [
+        os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..", "data", "evaluation", "scenarios.json"
+            )
+        ),
         os.path.join(os.path.dirname(__file__), "data", "eval", "scenarios.json"),
         os.path.join(os.getcwd(), "backend", "data", "eval", "scenarios.json"),
         os.path.join(os.getcwd(), "data", "eval", "scenarios.json"),
     ]
-    for p in possible_paths:
-        if os.path.exists(p):
-            return p
+
+    for path in possible_paths:
+        if os.path.exists(path):
+            return path
+
     return possible_paths[0]
 
 
@@ -816,28 +1016,38 @@ def run_evaluation_benchmark():
         top_match_file = top_chunk.get("doc_name") or top_chunk.get("source", "None")
         top_match_score = round(float(top_chunk.get("score", 0.0)), 3)
 
-        # 3. Check retrieval correctness
-        expected_doc = sc.get("expected_document", "").lower()
-        expected_topic = sc.get("expected_topic", "").lower()
+        # 3. Check retrieval correctness.
+        # NO_MATCH means the knowledge base is not expected to contain a
+        # relevant document for this scenario. Passing means the expected
+        # topic was NOT retrieved in the top 3 chunks.
+        expected_doc = (sc.get("expected_document") or "").strip().lower()
+        expected_topic = (sc.get("expected_topic") or "").strip().lower()
+        expects_no_match = expected_doc in {"no_match", "no match", "none"}
 
-        # Check if expected document is in top retrieved chunks or content mentions topic
         matches_doc = any(
             expected_doc in (c.get("doc_name", "") or c.get("source", "")).lower()
             for c in unique_chunks[:3]
-        )
+        ) if expected_doc and not expects_no_match else False
+
         matches_topic = any(
             expected_topic in c.get("text", "").lower()
             for c in unique_chunks[:3]
-        )
-        retrieval_passed = matches_doc or matches_topic
+        ) if expected_topic else False
 
-        # If expected document was retrieved in top 3, prioritize its filename/score for display
-        for c in unique_chunks[:3]:
-            c_file = (c.get("doc_name", "") or c.get("source", "")).lower()
-            if expected_doc in c_file:
-                top_match_file = c.get("doc_name") or c.get("source", top_match_file)
-                top_match_score = round(float(c.get("score", top_match_score)), 3)
-                break
+        if expects_no_match:
+            retrieval_passed = not matches_topic
+        else:
+            retrieval_passed = matches_doc or matches_topic
+
+        # If the expected document was retrieved in the top 3, prioritize
+        # its filename/score for display.
+        if not expects_no_match:
+            for c in unique_chunks[:3]:
+                c_file = (c.get("doc_name", "") or c.get("source", "")).lower()
+                if expected_doc and expected_doc in c_file:
+                    top_match_file = c.get("doc_name") or c.get("source", top_match_file)
+                    top_match_score = round(float(c.get("score", top_match_score)), 3)
+                    break
 
         # 4. Persona consistency & realism rating
         cust_type = (sc.get("customer_type") or "Calm").lower()
@@ -871,7 +1081,18 @@ def run_evaluation_benchmark():
             )
 
         # 7. Plain-language explanation for pass/fail
-        if retrieval_passed:
+        if expects_no_match and retrieval_passed:
+            pass_reason = (
+                f"No relevant document was expected for this scenario, and topic "
+                f"'{sc.get('expected_topic')}' was not found in the top 3 retrieved excerpts. "
+                f"The top retrieved document was '{top_match_file}' (score {top_match_score})."
+            )
+        elif expects_no_match and not retrieval_passed:
+            pass_reason = (
+                f"A no-match result was expected, but topic '{sc.get('expected_topic')}' "
+                f"was found in the top 3 retrieved excerpts."
+            )
+        elif retrieval_passed:
             pass_reason = (
                 f"Successfully retrieved '{sc.get('expected_document')}' with a match score of {top_match_score}. "
                 f"Generated messages grounded the inquiry in '{sc.get('product')}' and exhibited consistent {sc.get('customer_type')} persona cues."

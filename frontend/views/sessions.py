@@ -120,7 +120,13 @@ def render() -> None:
             product = session_data.get("product", "—")
             scenario = session_data.get("scenario", "")
             persona = session_data.get("persona") or "—"
-            max_turns = session_data.get("max_turns") or "—"
+
+            max_turns = session_data.get("max_turns")
+            if max_turns is None:
+                max_turns = sum(
+                    1 for msg in session_data.get("messages", [])
+                    if msg.get("role") == "customer"
+                )
             status = session_data.get("status", "configured")
             created_fmt = _format_created(session_data.get("created_at", ""))
             kb_docs = session_data.get("kb_documents") or []

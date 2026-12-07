@@ -77,7 +77,7 @@ class KnowledgeRecommendationRequest(BaseModel):
         - intent: Extracted customer intent from upstream intent agent.
         - product: Product or service name from session context.
         - history: Relevant prior conversation turns.
-        - session_id: Identifier of the active session (1-128 chars).
+        - session_id: Identifier of the active coaching session (1-128 chars).
         - kb_identifier: Vector collection name (defaults to 'support_kb').
         - limit: Maximum number of passages to retrieve (1-20, default: 3).
     """
@@ -104,7 +104,7 @@ class KnowledgeRecommendationRequest(BaseModel):
     session_id: str | None = Field(
         default=None,
         max_length=128,
-        description="Session identifier conforming to standard 1-128 ID chars.",
+        description="Session identifier conforming to standard 1-128 chars.",
     )
     kb_identifier: str = Field(
         default="support_kb",
@@ -162,21 +162,35 @@ class KnowledgeRecommendationRequest(BaseModel):
         """Tolerantly accept list of dicts, ConversationMessage dataclasses, or models."""
         if not isinstance(raw, list):
             return raw
+
         normalized = []
+
         for item in raw:
             if hasattr(item, "to_dict"):
                 item = item.to_dict()
+
             if isinstance(item, dict):
                 speaker = item.get("speaker") or item.get("role") or "customer"
                 content = item.get("content") or item.get("text") or ""
-                turn = item.get("turn_number") or item.get("turn")
-                normalized.append({
-                    "speaker": speaker,
-                    "content": content,
-                    "turn_number": turn,
-                })
+
+                # Stored message turns are zero-indexed; schema turn numbers are 1-indexed.
+                turn = item.get("turn_number")
+                if turn is None:
+                    raw_turn = item.get("turn")
+                    turn = int(raw_turn) + 1 if raw_turn is not None else None
+                elif int(turn) == 0:
+                    turn = 1
+
+                normalized.append(
+                    {
+                        "speaker": speaker,
+                        "content": content,
+                        "turn_number": turn,
+                    }
+                )
             else:
                 normalized.append(item)
+
         return normalized
 
 

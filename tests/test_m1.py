@@ -27,6 +27,16 @@ class FakePdf:
 
 SAMPLE_DIR = pathlib.Path(__file__).resolve().parent.parent / "data" / "sample_pdfs"
 
+@pytest.fixture
+def isolated_chroma(tmp_path, monkeypatch):
+    """Give each database-writing test its own temporary ChromaDB."""
+    rag_stub.get_chroma_client.clear()
+    monkeypatch.setattr(rag_stub, "CHROMA_DIR", tmp_path / "chroma")
+
+    yield
+
+    rag_stub.get_chroma_client.clear()
+
 
 def test_chunk_text_max_length_and_overlap():
     """1. chunk_text yields chunks of at most 500 chars with the specified overlap."""
@@ -52,7 +62,7 @@ def test_chunk_text_max_length_and_overlap():
     assert expected_overlap_text in chunks[1]
 
 
-def test_ingest_duplicate_pdf_leaves_chunk_count_unchanged():
+def test_ingest_duplicate_pdf_leaves_chunk_count_unchanged(isolated_chroma):
     """2. Ingesting the same PDF twice leaves the chunk count unchanged."""
     pdf_path = SAMPLE_DIR / "returns_and_refunds.pdf"
     assert pdf_path.exists(), f"Sample PDF not found at {pdf_path}"
@@ -76,11 +86,8 @@ def test_ingest_duplicate_pdf_leaves_chunk_count_unchanged():
     )
 
 
-def test_retrieve_refund_window_returns_refunds_doc():
-    """3. Querying 'What is the refund window?' after ingesting returns_and_refunds.pdf
-
-    returns a chunk from that doc as the top result.
-    """
+def test_retrieve_refund_window_returns_refunds_doc(isolated_chroma):
+    """Querying the refund window should return the returns policy first."""
     pdf_path = SAMPLE_DIR / "returns_and_refunds.pdf"
     fake_file = FakePdf(pdf_path)
 
@@ -97,6 +104,30 @@ def test_retrieve_refund_window_returns_refunds_doc():
     )
     assert "score" in top_hit and top_hit["score"] > 0
     assert "page" in top_hit
+
+
+def test_retrieve_digital_codes_returns_refunds_doc(isolated_chroma):
+    """Digital-codes refund query should rank the returns policy first."""
+    returns_pdf = SAMPLE_DIR / "returns_and_refunds.pdf"
+    technical_pdf = SAMPLE_DIR / "technical_support_faq.pdf"
+
+    rag_stub.clear()
+    rag_stub.ingest_pdfs([
+        FakePdf(returns_pdf),
+        FakePdf(technical_pdf),
+    ])
+
+    query = (
+        "Are digital codes or unsealed computer applications "
+        "eligible to get money back?"
+    )
+    hits = rag_stub.retrieve(query, k=3)
+
+    assert len(hits) > 0, "Retrieval returned no hits"
+    assert hits[0]["doc_name"] == "returns_and_refunds.pdf", (
+        f"Expected returns_and_refunds.pdf as top hit, "
+        f"got {hits[0]['doc_name']}"
+    )
 
 
 def test_session_save_creates_json_and_invalid_creates_no_file():
@@ -216,7 +247,7 @@ def test_tolerant_session_migration_converts_legacy_format():
     assert "metadata" not in migrated
 
 
-def test_retrieval_evaluation_hit3_at_least_eighty_percent():
+def test_retrieval_evaluation_hit3_at_least_eighty_percent(isolated_chroma):
     """7. Dense retrieval evaluation against 15 ground-truth questions achieves top-3 >= 12 of 15."""
     # Ensure KB has all sample PDFs ingested
     pdf_files = [

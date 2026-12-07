@@ -160,6 +160,24 @@ def ingest_pdfs(files: list[Any]) -> dict[str, Any]:
     }
 
 
+def _expand_query(query: str) -> str:
+    """Add policy vocabulary for common customer paraphrases."""
+    normalized = query.casefold()
+    expansions = []
+
+    synonyms = [
+        ("digital codes", "gift cards redeemed codes"),
+        ("computer applications", "software"),
+        ("unsealed", "opened"),
+        ("money back", "refund return"),
+    ]
+
+    for phrase, alternatives in synonyms:
+        if phrase in normalized:
+            expansions.append(alternatives)
+
+    return f"{query} {' '.join(expansions)}".strip()
+
 def retrieve(query: str, k: int = 3) -> list[dict[str, Any]]:
     """Retrieve top-k chunks matching the query using cosine similarity."""
     clean_query = query.strip()
@@ -172,7 +190,8 @@ def retrieve(query: str, k: int = 3) -> list[dict[str, Any]]:
         return []
 
     model = get_embedding_model()
-    query_embedding = model.encode([clean_query]).tolist()
+    expanded_query = _expand_query(clean_query)
+    query_embedding = model.encode([expanded_query]).tolist()
 
     n_results = min(k, total)
     results = collection.query(
