@@ -1,0 +1,47 @@
+[
+  {
+    "id": "damaged_delivery",
+    "name": "Damaged Luxury Delivery",
+    "product": "Artisan Ceramic Espresso Set",
+    "scenario": "The item arrived shattered shortly before an important anniversary dinner. The customer needs a prompt replacement or full refund.",
+    "customer_type": "Frustrated",
+    "expected_document": "returns_and_refunds.pdf",
+    "expected_topic": "damaged or faulty items"
+  },
+  {
+    "id": "unauthorized_subscription_charge",
+    "name": "Surprise Renewal Billing Dispute",
+    "product": "Pro Cloud Annual subscription",
+    "scenario": "The customer disputes an annual renewal charge after believing they canceled during the trial period and requests a refund.",
+    "customer_type": "Angry",
+    "expected_document": "NO_MATCH",
+    "expected_topic": "subscription cancellation"
+  },
+  {
+    "id": "flight_cancellation_stranded",
+    "name": "Last Flight Canceled - Stranded Traveler",
+    "product": "Flight FL-402",
+    "scenario": "The customer's final flight was canceled and they are stranded, needing urgent rebooking and accommodation.",
+    "customer_type": "Angry",
+    "expected_document": "NO_MATCH",
+    "expected_topic": "flight cancellation"
+  },
+  {
+    "id": "production_api_outage",
+    "name": "Production API 502 Outage - B2B Incident",
+    "product": "Production payment webhook API",
+    "scenario": "An enterprise customer's production checkout is failing with HTTP 502 errors during a high-impact sales event.",
+    "customer_type": "Frustrated",
+    "expected_document": "technical_support_faq.pdf",
+    "expected_topic": "service status page"
+  },
+  {
+    "id": "stolen_phone_account_lockout",
+    "name": "Stolen Phone & 2FA Lockout",
+    "product": "Customer account and two-step verification",
+    "scenario": "The customer's phone was stolen abroad, leaving them unable to receive SMS verification and access urgent tax documents.",
+    "customer_type": "Frustrated",
+    "expected_document": "account_and_password_faq.pdf",
+    "expected_topic": "two-step verification"
+  }
+]

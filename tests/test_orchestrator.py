@@ -18,9 +18,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.orchestrator.mock_components import MockAgent, MockSessionManager
-from backend.orchestrator.orchestrator import run_workflow
+from backend.orchestrator.orchestrator import (
+    run_workflow,
+    run_multi_agent_workflow,
+)
 from backend.orchestrator.schemas import WorkflowRequest, WorkflowResponse
-
+from backend.core.data_models import Session
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -181,3 +184,66 @@ def test_unexpected_error_is_handled_safely(session_manager):
     assert isinstance(response.error, str)
     assert "Traceback" not in response.error
     assert "Exception" not in response.error
+# ---------------------------------------------------------------------------
+# Multi-agent workflow tests
+# ---------------------------------------------------------------------------
+
+def test_multi_agent_workflow_success(session_manager):
+    """Multi-agent workflow completes and returns all expected agent outputs."""
+    request = WorkflowRequest(
+        session_id="sess-sim01",
+        message="Where is my order?",
+    )
+
+    response = run_multi_agent_workflow(request, session_manager)
+
+    assert response.status == "completed"
+    assert response.session_id == "sess-sim01"
+    assert response.error is None
+    assert isinstance(response.result, dict)
+
+    expected_agents = {
+        "customer_message",
+        "simulator",
+        "intent_sentiment",
+        "knowledge_recommendation",
+        "escalation_monitor",
+        "coaching",
+    }
+
+    assert expected_agents.issubset(response.result.keys())
+
+
+def test_multi_agent_workflow_unknown_session(session_manager):
+    """An unknown session returns a failed response."""
+    request = WorkflowRequest(
+        session_id="sess-unknown",
+        message="Where is my order?",
+    )
+
+    response = run_multi_agent_workflow(request, session_manager)
+
+    assert response.status == "failed"
+    assert response.result is None
+    assert response.error is not None
+
+
+def test_multi_agent_workflow_session_manager_failure():
+    """Session manager errors are handled safely."""
+    request = WorkflowRequest(
+        session_id="sess-demo01",
+        message="I need help.",
+    )
+
+    response = run_multi_agent_workflow(request, BrokenSessionManager())
+
+    assert response.status == "failed"
+    assert response.result is None
+    assert response.error is not None
+    assert "traceback" not in response.error.lower()
+
+
+def test_multi_agent_workflow_invalid_request():
+    """Invalid requests are rejected by Pydantic."""
+    with pytest.raises(ValidationError):
+        WorkflowRequest(session_id="", message="Hello")

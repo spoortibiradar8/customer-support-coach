@@ -8,18 +8,63 @@ NEG = [
     "angry", "ridiculous", "unacceptable", "worst", "terrible", "furious",
     "useless", "still", "again", "waiting", "never", "not working",
     "broken", "cancel", "lawyer", "complaint", "charged", "twice",
-    "problem", "issue", "!!",
+    "problem", "issue", "!!", "frustrating", "frustrated"
 ]
+
 POS = [
     "thanks", "thank you", "great", "perfect", "appreciate", "resolved",
-    "works", "happy", "helpful",
+    "works", "happy",
 ]
+
+# Positive-looking phrases that are actually negative when negated.
+NEGATED_POSITIVE_CUES = (
+    "not helpful", "isn't helpful", "isnt helpful", "not working",
+    "doesn't work", "does not work", "not resolved", "not fixed",
+    "not satisfied", "never helpful",
+)
+
 INTENTS = {
-    "Refund / billing": ["refund", "charge", "billing", "invoice", "payment", "money"],
-    "Cancellation": ["cancel", "close my account", "unsubscribe"],
-    "Technical issue": ["error", "not working", "broken", "crash", "login", "bug", "app"],
-    "Delivery / order": ["delivery", "order", "shipping", "package", "tracking"],
-    "Account access": ["password", "account", "locked", "access"],
+    "Account access": [
+        "password", "password reset", "reset link",
+        "forgot password", "login", "log in",
+        "sign in", "signin", "account access",
+        "locked account", "unable to access",
+        "registered email", "reset email",
+        "can't access", "cannot access",
+        "unable to log in", "unable to sign in",
+        "account locked", "locked out",
+    ],
+    "Refund / billing": [
+        "refund", "charge", "billing", "invoice",
+        "payment", "money",
+    ],
+    "Cancellation": [
+    "cancel", "cancellation", "subscription",
+    "close my account", "unsubscribe",
+    "stop future payments",
+    "stop my payments",
+    "end my subscription",
+    "terminate subscription",
+    ],
+    "Return / replacement": [
+        "damaged", "damage", "faulty", "defective", "replacement",
+        "replace", "wrong item", "arrived broken", "broken product",
+        "product arrived broken", "item arrived damaged",
+    ],
+    "Technical issue": [
+        "error", "not working", "broken", "crash",
+        "bug", "app",
+    ],
+    "Delivery / order": [
+    "delivery", "delivered", "shipping",
+    "package", "tracking", "courier",
+    "shipment", "parcel", "order",
+    "arrived", "not arrived",
+    "hasn't arrived", "has not arrived",
+    "delayed", "delay", "late",
+    "waiting for my order",
+    "where is my order",
+    ],
 }
 
 LADDERS = {
@@ -55,24 +100,40 @@ LADDERS = {
 
 
 def derive_recommendation_type(chunk: dict) -> str:
-    """Derive recommendation type ('Article' | 'FAQ' | 'Troubleshooting') from chunk heading/content."""
     doc_name = (chunk.get("doc_name") or chunk.get("source") or "").lower()
     text = (chunk.get("text") or "").lower()
 
-    if "faq" in doc_name or "?" in text or "how do i" in text or "can i" in text or "what is" in text:
+    if (
+        "faq" in doc_name
+        or "?" in text
+        or "how do i" in text
+        or "can i" in text
+        or "what is" in text
+    ):
         return "FAQ"
 
-    troubleshoot_words = ("troubleshoot", "repair", "fix", "damaged", "faulty", "error", "steps", "replace", "issue")
-    if any(k in doc_name for k in ("troubleshoot", "repair")) or any(k in text for k in troubleshoot_words):
+    troubleshoot_words = (
+        "troubleshoot", "repair", "fix", "damaged", "faulty",
+        "error", "steps", "replace", "issue"
+    )
+
+    if (
+        any(k in doc_name for k in ("troubleshoot", "repair"))
+        or any(k in text for k in troubleshoot_words)
+    ):
         return "Troubleshooting"
 
     return "Article"
 
 
 def simulate_customer(cfg, turn):
-    """Return a simulated customer message for the selected persona and emotional progression."""
     progression = (cfg.get("emotional_progression") or "").lower()
     persona = cfg.get("customer_type") or cfg.get("persona", "Calm")
+
+    # The API persona "Frustrated" corresponds to the simulator's
+    # "Impatient" message ladder. Avoid silently treating it as Calm.
+    if persona == "Frustrated":
+        persona = "Impatient"
 
     if progression == "gets_angrier":
         if turn == 0:
@@ -81,6 +142,7 @@ def simulate_customer(cfg, turn):
             ladder_key = "Impatient"
         else:
             ladder_key = "Angry"
+
     elif progression == "calms_down":
         if turn == 0:
             ladder_key = "Angry"
@@ -88,13 +150,16 @@ def simulate_customer(cfg, turn):
             ladder_key = "Impatient"
         else:
             ladder_key = "Calm"
+
     elif progression == "stays_calm":
         ladder_key = "Calm"
+
     else:
         ladder_key = persona if persona in LADDERS else "Calm"
 
     ladder = LADDERS.get(ladder_key, LADDERS["Calm"])
     message_index = min(turn, len(ladder) - 1)
+
     return ladder[message_index].format(
         p=cfg.get("product", "your product"),
         s=cfg.get("scenario", ""),
@@ -102,29 +167,115 @@ def simulate_customer(cfg, turn):
 
 
 def analyze_turn(text, history, cfg):
-    """Analyze intent, sentiment, escalation risk, coaching, and knowledge."""
-    t = text.lower()
-    neg = sum(word in t for word in NEG)
-    pos = sum(word in t for word in POS)
-    n_cust = sum(message["role"] == "customer" for message in history)
+    """Analyze a customer turn using its wording and conversation context."""
+    t = (text or "").lower()
+    history = history or []
 
-    urgency = 6 if any(word in t for word in ("today", "asap", "immediately", "urgent")) else 0
-    billing_issue = 8 if any(word in t for word in ("charged", "refund", "billing", "invoice", "payment", "twice")) else 0
+    def _role(message):
+        return (message.get("role") or message.get("speaker") or "").lower()
+
+    def _content(message):
+        return message.get("text") or message.get("content") or ""
+
+    customer_history = [
+        item for item in history
+        if isinstance(item, dict) and _role(item) == "customer"
+    ]
+    n_cust = len(customer_history)
+
+    negated_positive = any(phrase in t for phrase in NEGATED_POSITIVE_CUES)
+    neg = sum(word in t for word in NEG)
+    if negated_positive:
+        neg += 1
+    pos = sum(word in t for word in POS)
+
+    repeat_cues = (
+        "again", "still unresolved", "not resolved", "nobody helped",
+        "no one helped", "contacted support", "contacted you", "third time",
+        "3 times", "three times", "multiple times", "repeatedly",
+        "keep contacting", "already tried", "tried that already",
+    )
+    unresolved_cues = (
+        "still unresolved", "not resolved", "nobody helped", "no one helped",
+        "not fixed", "no response", "ignored", "nobody has resolved",
+        "hasn't been resolved", "has not been resolved", "already tried",
+        "tried that already", "not helpful",
+    )
+    issue_cues = (
+        "unable to", "can't", "cannot", "not able to", "haven't received",
+        "have not received", "not received", "doesn't work", "does not work",
+        "not working", "failed", "not arrived", "still facing",
+        "still having", "having trouble", "unable to log in",
+        "unable to sign in", "can't access", "cannot access", "can't log in",
+        "cannot log in", "can't sign in", "cannot sign in",
+    )
+
+    repeated_contact = any(cue in t for cue in repeat_cues)
+    unresolved_issue = any(cue in t for cue in unresolved_cues)
+    unresolved_problem = unresolved_issue or any(cue in t for cue in issue_cues)
+
+    urgency = 6 if any(
+        cue in t for cue in ("today", "asap", "immediately", "urgent", "move quicker", "faster")
+    ) else 0
+    billing_issue = 8 if any(
+        cue in t for cue in ("charged", "refund", "billing", "invoice", "payment", "twice")
+    ) else 0
+
     frustration = max(
         0,
         min(
             100,
             20 + neg * 10 - pos * 20
-            + billing_issue
-            + urgency
+            + billing_issue + urgency
             + (10 if t.count("!") >= 2 else 0)
-            + n_cust * 4,
+            + n_cust * 4
+            + (10 if repeated_contact else 0)
+            + (10 if unresolved_issue else 0),
         ),
     )
+    if unresolved_problem and frustration <= 30:
+        frustration = 35
+    if negated_positive and frustration < 40:
+        frustration = 40
+
+    # Respect the configured simulator persona on the opening turn.
+    persona = cfg.get("customer_type") or cfg.get("persona", "Calm")
+    progression = (cfg.get("emotional_progression") or "").lower()
+    if n_cust == 0 and persona == "Frustrated":
+        frustration = max(frustration, 40)
+
+    # Read the most recent stored customer frustration from message history.
+    previous_frustration = None
+    for previous in reversed(customer_history):
+        previous_analysis = previous.get("analysis") or {}
+        previous_score = previous_analysis.get("frustration_percent")
+        if previous_score is None:
+            previous_score = previous_analysis.get("frustration")
+        if previous_score is not None:
+            try:
+                previous_frustration = int(previous_score)
+            except (TypeError, ValueError):
+                previous_frustration = None
+            if previous_frustration is not None:
+                break
+
+    # For gets_angrier, each new customer turn must be at least 15 points
+    # more frustrated than the previous turn, capped at 100.
+    if progression == "gets_angrier" and previous_frustration is not None:
+        frustration = max(frustration, min(100, previous_frustration + 15))
+
+    # Explicit severe-anger language should cross the Angry threshold.
+    strong_anger_cues = (
+        "furious", "unacceptable", "ridiculous", "worst",
+        "file a complaint", "get me a manager", "ready to cancel",
+    )
+    if any(cue in t for cue in strong_anger_cues):
+        frustration = max(frustration, 75)
+
     emotion = (
         "Angry" if frustration >= 75
-        else "Frustrated" if frustration >= 50
-        else "Satisfied" if frustration <= 20
+        else "Frustrated" if frustration >= 35
+        else "Satisfied" if frustration <= 20 and pos > 0 and not unresolved_problem
         else "Neutral"
     )
     sentiment = {
@@ -133,18 +284,69 @@ def analyze_turn(text, history, cfg):
         "Neutral": "Neutral",
         "Satisfied": "Positive",
     }[emotion]
-    intent = next(
-        (name for name, words in INTENTS.items() if any(word in t for word in words)),
-        "General inquiry",
+
+    account_access_cues = (
+        "password", "reset link", "forgot password", "login", "log in",
+        "sign in", "signin", "account access", "registered email",
+        "unable to access", "reset email", "can't access", "cannot access",
+        "unable to log in", "unable to sign in", "can't log in",
+        "cannot log in", "can't sign in", "cannot sign in", "locked out",
+        "account locked",
     )
-    risk = max(0, min(100, int(frustration * 0.8 + neg * 6)))
+    return_replacement_cues = (
+        "damaged", "damage", "faulty", "defective", "replacement", "replace",
+        "wrong item", "arrived broken", "broken product", "product arrived broken",
+        "item arrived damaged",
+    )
+
+    if any(cue in t for cue in account_access_cues):
+        intent = "Account access"
+    elif any(cue in t for cue in return_replacement_cues):
+        intent = "Return / replacement"
+    elif any(word in t for word in INTENTS["Cancellation"]):
+        intent = "Cancellation"
+    else:
+        intent = next(
+        (
+            name for name, words in INTENTS.items()
+            if name != "Cancellation" and any(word in t for word in words)
+        ),
+        None,
+    )
+
+    # Follow-up messages often omit the original topic. Retain the latest
+    # known customer intent instead of resetting it to General inquiry.
+    previous_intent = None
+    for previous in reversed(customer_history):
+        previous_analysis = previous.get("analysis") or {}
+        previous_intent = previous_analysis.get("intent")
+        if previous_intent:
+            break
+    if intent is None:
+        intent = previous_intent or "General inquiry"
+
+    risk = max(
+        0,
+        min(
+            100,
+            int(
+                frustration * 0.8 + neg * 6
+                + (10 if repeated_contact else 0)
+                + (10 if unresolved_issue else 0)
+            ),
+        ),
+    )
 
     reasons = []
     if neg:
         reasons.append(f"{neg} negative cue(s) in the message")
-    if n_cust >= 3 and frustration >= 50:
-        reasons.append("customer has contacted repeatedly")
-    if any(word in t for word in ("cancel", "refund", "manager")):
+    if unresolved_problem:
+        reasons.append("customer reports an unresolved problem")
+    if repeated_contact:
+        reasons.append("customer reports repeated contact or an unsuccessful previous step")
+    if unresolved_issue:
+        reasons.append("previous issue remains unresolved")
+    if any(cue in t for cue in ("cancel", "refund", "manager")):
         reasons.append("explicit churn/escalation request")
 
     opener = {
@@ -153,6 +355,14 @@ def analyze_turn(text, history, cfg):
         "Neutral": "Thanks for the details. ",
         "Satisfied": "Glad to hear that! ",
     }[emotion]
+
+    # Carry the original customer topic into retrieval for context-dependent
+    # follow-ups such as "I've already tried that".
+    previous_customer_text = next(
+        (_content(item) for item in reversed(customer_history) if _content(item)),
+        "",
+    )
+    retrieval_query = f"{intent} {text} {previous_customer_text}".strip()
 
     return {
         "intent": intent,
@@ -169,7 +379,7 @@ def analyze_turn(text, history, cfg):
             f"{opener}Regarding your {intent.lower()}, here's what I'll do next: "
             "[use the knowledge panel steps]. Does that work for you?"
         ),
-        "chunks": rag_stub.retrieve(text, k=3),
+        "chunks": rag_stub.retrieve(retrieval_query, k=3),
     }
 
 
@@ -180,7 +390,6 @@ def evaluate_agent_reply(
     policies=None,
     product_name=None,
 ):
-    """Evaluate an agent reply across 8 coaching dimensions using CoachingResponseAgent."""
     return _coaching_agent.evaluate_reply(
         reply_text=text,
         customer_message=customer_message,

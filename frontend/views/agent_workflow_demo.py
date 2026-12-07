@@ -7,11 +7,9 @@ from typing import Any
 
 import streamlit as st
 
-from backend.orchestrator.mock_components import MockAgent, MockSessionManager
-from backend.orchestrator.orchestrator import run_workflow
+from backend.orchestrator.orchestrator import run_multi_agent_workflow as run_workflow
 from backend.orchestrator.schemas import WorkflowRequest
 from backend.services import pipeline_stub as pipe
-
 
 def _sample_payload() -> dict[str, Any]:
     """Return a clean realistic default payload for the panel."""
@@ -77,7 +75,16 @@ def _normalize_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
     if "workflow" in payload and isinstance(payload["workflow"], dict):
         payload = payload["workflow"]
 
-    raw_matches = payload.get("matched_kb") or payload.get("kb_matches") or default["matched_kb"]
+    if "matched_kb" in payload:
+        raw_matches = payload["matched_kb"]
+        has_explicit_matches = True
+    elif "kb_matches" in payload:
+        raw_matches = payload["kb_matches"]
+        has_explicit_matches = True
+    else:
+        raw_matches = default["matched_kb"]
+        has_explicit_matches = False
+
     matched_kb = _dedupe_names(raw_matches)
 
     frustration = payload.get("frustration")
@@ -92,88 +99,98 @@ def _normalize_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
         "emotion": payload.get("emotion") or default["emotion"],
         "frustration_trend": trend,
         "kb_query": payload.get("kb_query") or payload.get("query_context") or default["kb_query"],
-        "matched_kb": matched_kb if matched_kb else default["matched_kb"],
+        "matched_kb": matched_kb if has_explicit_matches else default["matched_kb"],
     }
 
     return normalized
 
 
 def _coerce_workflow_payload(message: str) -> dict[str, Any]:
-    """Resolve the latest workflow result from the backend and map it to the demo panel."""
+    """Run the real multi-agent workflow and expose its intent and KB results."""
     clean_message = (message or "").strip()
     default = _sample_payload()
 
     if not clean_message:
         return default
 
+    session_id = "sess-workflow-demo"
+    session_data = {
+        "session_id": session_id,
+        "mode": "Manual",
+        "product": "Acme Online Store",
+        "scenario": "",
+        "persona": "Calm",
+        "max_turns": 1,
+        "messages": [],
+        "analyses": [],
+        "tone": [],
+        "kb_documents": [],
+        "status": "configured",
+    }
+
+    class _DemoSessionManager:
+        """Provide the one-turn session required by the production orchestrator."""
+
+        def get_session(self, requested_id: str) -> dict[str, Any] | None:
+            return session_data if requested_id == session_id else None
+
     try:
-        session_manager = MockSessionManager()
-        session = session_manager.get_session("sess-demo01") or session_manager.create_session("sess-demo01")
         response = run_workflow(
-            WorkflowRequest(session_id=session.session_id, message=clean_message),
-            session_manager=session_manager,
-            agent=MockAgent(),
+            WorkflowRequest(
+                session_id=session_id,
+                message=clean_message,
+            ),
+            session_manager=_DemoSessionManager(),
         )
 
-        if getattr(response, "status", None) == "completed" and isinstance(getattr(response, "result", None), dict):
-            analysis = response.result
-            fallback = pipe.analyze_turn(
-                clean_message,
-                [{"role": "customer", "text": clean_message}],
-                {"product": "Acme Online Store", "mode": "Manual", "persona": "Calm"},
-            )
-            customer_message = clean_message
-            payload = {
-                "customer_message": customer_message,
-                "intent": analysis.get("intent") or fallback.get("intent") or analysis.get("response") or default["intent"],
-                "emotion": analysis.get("emotion") or fallback.get("emotion") or default["emotion"],
-                "frustration": analysis.get("frustration") if "frustration" in analysis else fallback.get("frustration"),
-                "frustration_trend": (
-                    analysis.get("frustration_trend")
-                    or analysis.get("trend")
-                    or _frustration_trend(analysis.get("frustration", fallback.get("frustration", 0)))
-                    or default["frustration_trend"]
-                ),
-                "kb_query": analysis.get("kb_query") or fallback.get("kb_query") or customer_message,
-                "matched_kb": analysis.get("matched_kb") or fallback.get("chunks") or default["matched_kb"],
-            }
-            return _normalize_payload(payload)
-    except Exception:
-        pass
-
-    try:
-        analysis = pipe.analyze_turn(
-            clean_message,
-            [{"role": "customer", "text": clean_message}],
-            {"product": "Acme Online Store", "mode": "Manual", "persona": "Calm"},
-        )
-        chunks = analysis.get("chunks", [])
-        matched_kb = _dedupe_names(
-            [
-                {
-                    "doc_name": chunk.get("doc_name") or chunk.get("source") or "Knowledge article",
-                    "source": chunk.get("source") or chunk.get("doc_name") or "Knowledge article",
-                }
-                for chunk in chunks[:3]
-            ]
-        ) or [
-            "billing-policy.pdf",
-            "refund-policy.pdf",
-            "duplicate-payment-guidance.pdf",
-        ]
-        return _normalize_payload(
-            {
+        result = getattr(response, "result", None)
+        if getattr(response, "status", None) != "completed" or not isinstance(result, dict):
+            return _normalize_payload({
                 "customer_message": clean_message,
-                "intent": analysis.get("intent", default["intent"]),
-                "emotion": analysis.get("emotion", default["emotion"]),
-                "frustration": analysis.get("frustration", 0),
-                "frustration_trend": _frustration_trend(analysis.get("frustration", 0)),
+                "intent": "Analysis unavailable",
+                "emotion": "Unknown",
+                "frustration_trend": "stable",
                 "kb_query": clean_message,
-                "matched_kb": matched_kb,
-            }
+                "matched_kb": [],
+            })
+
+        # The production orchestrator returns each specialist agent's output
+        # under its own key. Keep a top-level fallback for focused unit tests
+        # and older serialized responses.
+        sentiment = result.get("intent_sentiment") or result
+        knowledge = result.get("knowledge_recommendation") or {}
+        passages = (
+            knowledge.get("passages", [])
+            if isinstance(knowledge, dict)
+            else []
         )
+        frustration = sentiment.get(
+            "frustration",
+            sentiment.get("frustration_percent", 0),
+        )
+
+        return _normalize_payload({
+            "customer_message": clean_message,
+            "intent": sentiment.get("intent") or default["intent"],
+            "emotion": sentiment.get("emotion") or default["emotion"],
+            "frustration": frustration,
+            "frustration_trend": _frustration_trend(frustration),
+            "kb_query": knowledge.get("query") or clean_message,
+            # Only show passages returned by the Knowledge Recommendation Agent.
+            # Do not substitute raw RAG chunks from the legacy pipeline.
+            "matched_kb": _dedupe_names(passages),
+        })
+
     except Exception:
-        return default
+        # Fail visibly rather than presenting unrelated raw-RAG or sample matches.
+        return _normalize_payload({
+            "customer_message": clean_message,
+            "intent": "Analysis unavailable",
+            "emotion": "Unknown",
+            "frustration_trend": "stable",
+            "kb_query": clean_message,
+            "matched_kb": [],
+        })
 
 
 def render() -> None:
